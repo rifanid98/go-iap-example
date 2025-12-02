@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/awa/go-iap/playstore"
 	"github.com/example/iap-backend/internal/config"
 	"google.golang.org/api/androidpublisher/v3"
-	"google.golang.org/api/option"
 )
 
 type GooglePurchaseType string
@@ -23,105 +23,99 @@ type GoogleVerifyResult struct {
 }
 
 type Verifier struct {
-	cfg     *config.Config
-	service *androidpublisher.Service
+	cfg       *config.Config
+	playstore *playstore.Client
 }
 
 func NewVerifier(cfg *config.Config) *Verifier {
 	return &Verifier{cfg: cfg}
 }
 
-// lazy init Google API service
-func (v *Verifier) googleService(ctx context.Context) (*androidpublisher.Service, error) {
-	if v.service != nil {
-		return v.service, nil
+func (v *Verifier) playstoreClient() (*playstore.Client, error) {
+	if v.playstore != nil {
+		return v.playstore, nil
 	}
 
-	svc, err := androidpublisher.NewService(ctx,
-		option.WithCredentialsJSON([]byte(v.cfg.GoogleCredsJSON)),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("google client init: %w", err)
-	}
-
-	v.service = svc
-	return svc, nil
-}
-
-// VerifyGoogle verifies + acknowledges Google Play purchases (inapp or subscription)
-func (v *Verifier) VerifyGoogle(ctx context.Context, productId, purchaseToken string) (map[string]any, error) {
-	svc, err := v.googleService(ctx)
+	client, err := playstore.New([]byte(v.cfg.GoogleCredsJSON))
 	if err != nil {
 		return nil, err
 	}
 
-	// 1️⃣ try in-app / one-time purchase
-	inappCall := svc.Purchases.Products.Get(v.cfg.AndroidPackage, productId, purchaseToken)
-	inappResp, inappErr := inappCall.Context(ctx).Do()
+	v.playstore = client
+	return client, nil
+}
+
+func (v *Verifier) VerifyGoogle(ctx context.Context, productId, purchaseToken string) (map[string]interface{}, error) {
+	_, err := v.playstoreClient()
+	if err != nil {
+		return nil, err
+	}
+
+	bts, err := json.Marshal(map[string]any{
+		// any metadata you need
+		"acked-from": "server",
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	developerPayload := string(bts)
+
+	// 1️⃣ TRY IN-APP PURCHASE
+	inappResp, inappErr := v.playstore.VerifyProductV2(
+		ctx,
+		v.cfg.AndroidPackage,
+		purchaseToken,
+	)
 
 	if inappErr == nil {
-		// ACK in-app purchase
-		ackErr := v.ackInApp(ctx, svc, productId, purchaseToken)
-		if ackErr != nil {
-			return nil, fmt.Errorf("ack inapp failed: %w", ackErr)
+		// ACK INAPP
+		if err := v.playstore.AcknowledgeProduct(ctx,
+			v.cfg.AndroidPackage,
+			productId,
+			purchaseToken,
+			developerPayload,
+		); err != nil {
+			return nil, fmt.Errorf("ack product failed: %w", err)
 		}
 
-		out := convertToMap(inappResp)
 		return convertToMap(&GoogleVerifyResult{
 			Type:     PurchaseTypeInApp,
-			Response: out,
+			Response: convertToMap(inappResp),
 		}), nil
 	}
 
-	// 2️⃣ try subscription
-	subCall := svc.Purchases.Subscriptions.Get(v.cfg.AndroidPackage, productId, purchaseToken)
-	subResp, subErr := subCall.Context(ctx).Do()
+	// 2️⃣ TRY SUBSCRIPTION
+	subResp, subErr := v.playstore.VerifySubscriptionV2(
+		ctx,
+		v.cfg.AndroidPackage,
+		purchaseToken,
+	)
 
 	if subErr == nil {
-		// ACK subscription
-		ackErr := v.ackSubscription(ctx, svc, productId, purchaseToken)
-		if ackErr != nil {
-			return nil, fmt.Errorf("ack subscription failed: %w", ackErr)
+		// ACK SUBSCRIPTION
+		acknowledgeRequest := &androidpublisher.SubscriptionPurchasesAcknowledgeRequest{DeveloperPayload: developerPayload}
+		if err := v.playstore.AcknowledgeSubscription(ctx,
+			v.cfg.AndroidPackage,
+			productId,
+			purchaseToken,
+			acknowledgeRequest,
+		); err != nil {
+			return nil, fmt.Errorf("ack subscription failed: %w", err)
 		}
 
-		out := convertToMap(subResp)
 		return convertToMap(&GoogleVerifyResult{
 			Type:     PurchaseTypeSubscription,
-			Response: out,
+			Response: convertToMap(subResp),
 		}), nil
 	}
 
-	// 3️⃣ both failed → invalid purchase token
-	return nil, fmt.Errorf("google verify failed: inapp=%v subscription=%v", inappErr, subErr)
-}
-
-func (v *Verifier) ackInApp(ctx context.Context, svc *androidpublisher.Service, productId, token string) error {
-	req := &androidpublisher.ProductPurchasesAcknowledgeRequest{
-		DeveloperPayload: "server-ack",
-	}
-
-	err := svc.Purchases.Products.Acknowledge(
-		v.cfg.AndroidPackage,
-		productId,
-		token,
-		req,
-	).Context(ctx).Do()
-	return err
-}
-
-func (v *Verifier) ackSubscription(ctx context.Context, svc *androidpublisher.Service, subscriptionId, token string) error {
-	req := &androidpublisher.SubscriptionPurchasesAcknowledgeRequest{
-		DeveloperPayload: "server-ack",
-	}
-
-	err := svc.Purchases.Subscriptions.Acknowledge(
-		v.cfg.AndroidPackage,
-		subscriptionId,
-		token,
-		req,
-	).Context(ctx).Do()
-
-	return err
+	// 3️⃣ BOTH FAILED
+	return nil, fmt.Errorf(
+		"google verify failed: inapp=%v subscription=%v",
+		inappErr,
+		subErr,
+	)
 }
 
 func convertToMap(v interface{}) map[string]interface{} {
